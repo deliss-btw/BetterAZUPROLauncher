@@ -1,0 +1,340 @@
+use crate::{
+    game,
+    manifest::Manifest,
+    verify::{self, Event, Progress},
+};
+use eframe::egui::{self, Color32, RichText, Vec2};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread,
+};
+
+const PAPER: Color32 = Color32::from_rgb(239, 233, 222);
+const MUTED: Color32 = Color32::from_rgb(170, 163, 152);
+const GOLD: Color32 = Color32::from_rgb(215, 185, 124);
+
+struct Installation {
+    root: PathBuf,
+    manifest: Arc<Manifest>,
+}
+
+enum Message {
+    Loaded(Result<Installation, String>),
+    Verify(Event),
+}
+
+pub struct Launcher {
+    installation: Option<Installation>,
+    cover: Option<egui::TextureHandle>,
+    receiver: Option<Receiver<Message>>,
+    cancel: Arc<AtomicBool>,
+    progress: Option<Progress>,
+    status: String,
+    error: bool,
+}
+
+impl Launcher {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.visuals = egui::Visuals::dark();
+        style.visuals.panel_fill = Color32::from_rgb(22, 21, 20);
+        style.visuals.override_text_color = Some(PAPER);
+        style.visuals.selection.bg_fill = Color32::from_rgb(94, 79, 51);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 40, 36);
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(58, 54, 46);
+        style.spacing.item_spacing = Vec2::new(12.0, 12.0);
+        style.spacing.button_padding = Vec2::new(16.0, 12.0);
+        for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            style
+                .text_styles
+                .insert(role, egui::FontId::proportional(16.0));
+        }
+        cc.egui_ctx.set_style(style);
+        let mut app = Self {
+            installation: None,
+            cover: image::load_from_memory(include_bytes!("../assets/cover.png"))
+                .ok()
+                .map(|image| {
+                    let rgba = image.to_rgba8();
+                    cc.egui_ctx.load_texture(
+                        "game-cover",
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [rgba.width() as usize, rgba.height() as usize],
+                            &rgba,
+                        ),
+                        egui::TextureOptions::LINEAR,
+                    )
+                }),
+            receiver: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: None,
+            status: "choose your game folder to get started".into(),
+            error: false,
+        };
+        if let Some(root) = game::discover() {
+            app.load(root, &cc.egui_ctx);
+        }
+        app
+    }
+
+    fn load(&mut self, root: PathBuf, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        self.status = "reading the installed version".into();
+        self.error = false;
+        self.progress = None;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> anyhow::Result<Installation> {
+                let root = root.canonicalize()?;
+                let manifest = Arc::new(Manifest::load(&root)?);
+                Ok(Installation { root, manifest })
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(Message::Loaded(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn verify(&mut self, ctx: &egui::Context) {
+        let Some(installation) = &self.installation else {
+            return;
+        };
+        let root = installation.root.clone();
+        let manifest = installation.manifest.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        self.status = "checking game files".into();
+        self.error = false;
+        self.progress = Some(Progress::default());
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = verify::run(&root, &manifest, &cancel, |event| {
+                let _ = sender.send(Message::Verify(event));
+                ctx.request_repaint();
+            });
+            if let Err(error) = result {
+                let _ = sender.send(Message::Verify(Event::Error(format!("{error:#}"))));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn paint_background(&self, ui: &egui::Ui) {
+        let rect = ui.max_rect().expand(32.0);
+        if let Some(texture) = &self.cover {
+            let source = texture.size_vec2();
+            let scale = (rect.width() / source.x).max(rect.height() / source.y);
+            let visible = rect.size() / (source * scale);
+            let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), visible);
+            egui::Image::from_texture(texture).uv(uv).paint_at(ui, rect);
+        }
+        let top = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), 108.0));
+        let bottom =
+            egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 280.0), rect.max);
+        ui.painter()
+            .rect_filled(top, 0.0, Color32::from_black_alpha(184));
+        ui.painter().rect_filled(
+            bottom,
+            0.0,
+            Color32::from_rgba_unmultiplied(22, 21, 20, 240),
+        );
+    }
+
+    fn receive(&mut self) {
+        let messages: Vec<_> = self
+            .receiver
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for message in messages {
+            match message {
+                Message::Loaded(result) => {
+                    self.receiver = None;
+                    match result {
+                        Ok(installation) => {
+                            self.installation = Some(installation);
+                            self.status = "installation found · files have not been checked".into();
+                        }
+                        Err(error) => {
+                            self.status = error;
+                            self.error = true;
+                        }
+                    }
+                }
+                Message::Verify(Event::Progress(progress)) => self.progress = Some(progress),
+                Message::Verify(Event::Finished(progress)) => {
+                    self.receiver = None;
+                    self.error = progress.damaged > 0;
+                    self.status = if self.error {
+                        format!(
+                            "files needing repair: {} · downloads are not available yet",
+                            progress.damaged
+                        )
+                    } else {
+                        "check complete · all files match".into()
+                    };
+                    self.progress = Some(progress);
+                }
+                Message::Verify(Event::Cancelled) => {
+                    self.receiver = None;
+                    self.status = "file check stopped".into();
+                }
+                Message::Verify(Event::Error(error)) => {
+                    self.receiver = None;
+                    self.status = error;
+                    self.error = true;
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for Launcher {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.receive();
+        let busy = self.receiver.is_some();
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(22, 21, 20))
+                    .inner_margin(32),
+            )
+            .show(ctx, |ui| {
+                self.paint_background(ui);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Better AZUPRO").size(20.0));
+                    ui.label(RichText::new("/ jp").color(GOLD));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("game folder"))
+                            .clicked()
+                            && let Some(root) = rfd::FileDialog::new()
+                                .set_title("azur promilia jp folder")
+                                .pick_folder()
+                        {
+                            self.load(root, ctx);
+                        }
+                    });
+                });
+                ui.add_space((ui.available_height() - 224.0).max(96.0));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Azur Promilia").size(32.0));
+                        let version = self
+                            .installation
+                            .as_ref()
+                            .map(|game| format!("japan · version {}", game.manifest.version))
+                            .unwrap_or_else(|| "japan · no game selected".into());
+                        ui.label(RichText::new(version).color(MUTED));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !busy && self.installation.is_some(),
+                                egui::Button::new(
+                                    RichText::new("play").color(Color32::from_rgb(30, 27, 22)),
+                                )
+                                .fill(GOLD)
+                                .min_size(Vec2::new(144.0, 48.0)),
+                            )
+                            .clicked()
+                            && let Some(game) = &self.installation
+                        {
+                            match game::launch(&game.root) {
+                                Ok(()) => {
+                                    self.status = "game client started".into();
+                                    self.error = false;
+                                }
+                                Err(error) => {
+                                    self.status = format!("{error:#}");
+                                    self.error = true;
+                                }
+                            }
+                        }
+                        if busy {
+                            if self.progress.is_some() && ui.button("stop").clicked() {
+                                self.cancel.store(true, Ordering::Relaxed);
+                            }
+                        } else if ui
+                            .add_enabled(
+                                self.installation.is_some(),
+                                egui::Button::new("check files"),
+                            )
+                            .clicked()
+                        {
+                            self.verify(ctx);
+                        }
+                    });
+                });
+                ui.add_space(20.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new(&self.status).color(if self.error {
+                    Color32::from_rgb(235, 155, 136)
+                } else {
+                    MUTED
+                }));
+                if let Some(progress) = &self.progress {
+                    let fraction = if progress.total == 0 {
+                        0.0
+                    } else {
+                        progress.bytes as f32 / progress.total as f32
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .fill(GOLD)
+                            .desired_height(4.0),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {} files · {:.2} / {:.2} GB",
+                            progress.checked,
+                            progress.files,
+                            progress.bytes as f64 / 1e9,
+                            progress.total as f64 / 1e9
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                    if busy {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&progress.current).size(12.0).color(MUTED),
+                            )
+                            .truncate(),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("game downloads and updates are coming later")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                }
+                if let Some(game) = &self.installation {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(game.root.display().to_string())
+                                .size(12.0)
+                                .color(MUTED),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+    }
+}
+
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
