@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::File,
@@ -7,14 +7,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Manifest {
     pub name: String,
     pub version: String,
     pub files: Vec<Entry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Entry {
     pub path: String,
     pub hash: String,
@@ -33,17 +33,43 @@ impl Entry {
 
 impl Manifest {
     pub fn load(root: &Path) -> Result<Self> {
-        let file = File::open(root.join("manifest.json")).context("manifest.json was not found")?;
+        let cached = root.join(".better-azupro/manifest.json");
+        let path = if cached.is_file() {
+            cached
+        } else {
+            root.join("manifest.json")
+        };
+        let file = File::open(path).context("manifest.json was not found")?;
         let manifest: Self =
             serde_json::from_reader(BufReader::new(file)).context("could not read the manifest")?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let manifest = self;
         ensure!(
             manifest.name == "AZUPRO_JP",
             "this is not an azur promilia jp installation"
+        );
+        ensure!(
+            !manifest.version.trim().is_empty(),
+            "the manifest has no game version"
         );
         ensure!(!manifest.files.is_empty(), "the manifest contains no files");
         let mut paths = HashSet::with_capacity(manifest.files.len());
         for entry in &manifest.files {
             let path = relative_path(&entry.path)?;
+            ensure!(
+                !path
+                    .components()
+                    .next()
+                    .unwrap()
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(".better-azupro"),
+                "manifest uses the launcher's state directory"
+            );
             ensure!(
                 paths.insert(path.to_string_lossy().to_lowercase()),
                 "duplicate path: {}",
@@ -52,8 +78,18 @@ impl Manifest {
             entry.size()?;
             entry.hash()?;
         }
+        for path in &paths {
+            let mut parent = Path::new(path).parent();
+            while let Some(directory) = parent {
+                ensure!(
+                    !paths.contains(&directory.to_string_lossy().to_lowercase()),
+                    "file conflicts with directory: {path}"
+                );
+                parent = directory.parent();
+            }
+        }
         manifest.total_size()?;
-        Ok(manifest)
+        Ok(())
     }
 
     pub fn total_size(&self) -> Result<u64> {

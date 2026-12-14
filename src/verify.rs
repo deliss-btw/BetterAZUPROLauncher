@@ -23,7 +23,7 @@ pub struct Progress {
 
 pub enum Event {
     Progress(Progress),
-    Finished(Progress),
+    Finished(Progress, Vec<String>),
     Cancelled,
     Error(String),
 }
@@ -40,6 +40,7 @@ pub fn run(
         ..Default::default()
     };
     let mut last_update = Instant::now();
+    let mut damaged = Vec::new();
     for entry in &manifest.files {
         if cancel.load(Ordering::Relaxed) {
             send(Event::Cancelled);
@@ -73,6 +74,7 @@ pub fn run(
         }
         if !matches!(result, Ok(true)) {
             progress.damaged += 1;
+            damaged.push(entry.path.clone());
         }
         progress.bytes = start + expected;
         progress.checked += 1;
@@ -81,7 +83,7 @@ pub fn run(
             last_update = Instant::now();
         }
     }
-    send(Event::Finished(progress));
+    send(Event::Finished(progress, damaged));
     Ok(())
 }
 
@@ -110,7 +112,7 @@ mod tests {
         };
         let mut result = None;
         run(&root, &manifest, &AtomicBool::new(false), |event| {
-            if let Event::Finished(progress) = event {
+            if let Event::Finished(progress, _) = event {
                 result = Some(progress);
             }
         })
@@ -143,7 +145,7 @@ mod tests {
             &AtomicBool::new(true),
             |event| match event {
                 Event::Cancelled => cancelled = true,
-                Event::Finished(_) => panic!("cancelled verification reported success"),
+                Event::Finished(_, _) => panic!("cancelled verification reported success"),
                 _ => {}
             },
         )

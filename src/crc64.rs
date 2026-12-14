@@ -23,6 +23,7 @@ const fn table() -> [u64; 256] {
 
 const TABLE: [u64; 256] = table();
 
+#[derive(Clone)]
 pub struct Crc64(u64);
 
 impl Crc64 {

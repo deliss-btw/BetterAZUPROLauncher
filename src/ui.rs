@@ -1,10 +1,13 @@
 use crate::{
-    game,
+    api::Release,
+    game, install,
     manifest::Manifest,
+    update::{self, Plan},
     verify::{self, Event, Progress},
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{
         Arc,
@@ -20,12 +23,15 @@ const GOLD: Color32 = Color32::from_rgb(215, 185, 124);
 
 struct Installation {
     root: PathBuf,
-    manifest: Arc<Manifest>,
+    manifest: Option<Arc<Manifest>>,
 }
 
 enum Message {
     Loaded(Result<Installation, String>),
     Verify(Event),
+    Prepared(Result<(Arc<Release>, Plan), String>),
+    Update(update::Event),
+    Updated(Result<Option<Manifest>, String>),
 }
 
 pub struct Launcher {
@@ -36,6 +42,9 @@ pub struct Launcher {
     progress: Option<Progress>,
     status: String,
     error: bool,
+    installing: bool,
+    release: Option<Arc<Release>>,
+    damaged: HashSet<String>,
 }
 
 impl Launcher {
@@ -75,6 +84,9 @@ impl Launcher {
             progress: None,
             status: "choose your game folder to get started".into(),
             error: false,
+            installing: false,
+            release: None,
+            damaged: HashSet::new(),
         };
         if let Some(root) = game::discover() {
             app.load(root, &cc.egui_ctx);
@@ -88,11 +100,13 @@ impl Launcher {
         self.status = "reading the installed version".into();
         self.error = false;
         self.progress = None;
+        self.release = None;
+        self.damaged.clear();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let result = (|| -> anyhow::Result<Installation> {
                 let root = root.canonicalize()?;
-                let manifest = Arc::new(Manifest::load(&root)?);
+                let manifest = update::installed(&root)?.map(Arc::new);
                 Ok(Installation { root, manifest })
             })()
             .map_err(|error| format!("{error:#}"));
@@ -106,7 +120,10 @@ impl Launcher {
             return;
         };
         let root = installation.root.clone();
-        let manifest = installation.manifest.clone();
+        let Some(manifest) = installation.manifest.clone() else {
+            return;
+        };
+        self.release = None;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
         let (sender, receiver) = mpsc::channel();
@@ -124,6 +141,67 @@ impl Launcher {
                 let _ = sender.send(Message::Verify(Event::Error(format!("{error:#}"))));
                 ctx.request_repaint();
             }
+        });
+    }
+
+    fn check_updates(&mut self, ctx: &egui::Context) {
+        let Some(installation) = &self.installation else {
+            return;
+        };
+        let root = installation.root.clone();
+        let damaged = self.damaged.clone();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        self.release = None;
+        self.progress = None;
+        self.status = "fetching manifest".into();
+        self.error = false;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> anyhow::Result<_> {
+                update::runtime()?.block_on(update::prepare(&root, &cancel, &damaged))
+            })()
+            .map(|(release, plan)| (Arc::new(release), plan))
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(Message::Prepared(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn download(&mut self, ctx: &egui::Context) {
+        let (Some(installation), Some(release)) = (&self.installation, &self.release) else {
+            return;
+        };
+        let root = installation.root.clone();
+        let release = release.clone();
+        let damaged = self.damaged.clone();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        self.progress = Some(Progress::default());
+        self.installing = false;
+        self.status = "preparing download".into();
+        self.error = false;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> anyhow::Result<_> {
+                update::runtime()?.block_on(update::run(
+                    &root,
+                    release,
+                    &damaged,
+                    cancel,
+                    |event| {
+                        let _ = sender.send(Message::Update(event));
+                        ctx.request_repaint();
+                    },
+                ))
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(Message::Updated(result));
+            ctx.request_repaint();
         });
     }
 
@@ -160,8 +238,14 @@ impl Launcher {
                     self.receiver = None;
                     match result {
                         Ok(installation) => {
+                            self.status = if install::pending(&installation.root) {
+                                "unfinished update, check updates to recover before playing".into()
+                            } else if installation.manifest.is_some() {
+                                "".into()
+                            } else {
+                                "folder selected, ready to install".into()
+                            };
                             self.installation = Some(installation);
-                            self.status = "installation found · files have not been checked".into();
                         }
                         Err(error) => {
                             self.status = error;
@@ -170,22 +254,89 @@ impl Launcher {
                     }
                 }
                 Message::Verify(Event::Progress(progress)) => self.progress = Some(progress),
-                Message::Verify(Event::Finished(progress)) => {
+                Message::Verify(Event::Finished(progress, damaged)) => {
+                    self.damaged = damaged.into_iter().collect();
                     self.receiver = None;
                     self.error = progress.damaged > 0;
                     self.status = if self.error {
                         format!(
-                            "files needing repair: {} · downloads are not available yet",
+                            "files needing repair: {}, check updates to download replacements",
                             progress.damaged
                         )
                     } else {
-                        "check complete · all files match".into()
+                        "check complete, all files match".into()
                     };
                     self.progress = Some(progress);
                 }
                 Message::Verify(Event::Cancelled) => {
                     self.receiver = None;
                     self.status = "file check stopped".into();
+                }
+                Message::Prepared(result) => {
+                    self.receiver = None;
+                    match result {
+                        Ok((release, plan)) => {
+                            let same_version = self
+                                .installation
+                                .as_ref()
+                                .and_then(|game| game.manifest.as_ref())
+                                .is_some_and(|manifest| {
+                                    manifest.version == release.manifest.version
+                                });
+                            if plan.downloads.is_empty() && plan.removals.is_empty() && same_version
+                            {
+                                self.status = format!(
+                                    "no changes found, version {}",
+                                    release.manifest.version
+                                );
+                            } else {
+                                self.status = format!(
+                                    "version {}, {} files to download, {:.2} GB",
+                                    release.manifest.version,
+                                    plan.downloads.len(),
+                                    plan.bytes as f64 / 1e9
+                                );
+                                self.release = Some(release);
+                            }
+                        }
+                        Err(error) => {
+                            self.error = !self.cancel.load(Ordering::Relaxed);
+                            self.status = if self.error {
+                                error
+                            } else {
+                                "update check stopped".into()
+                            };
+                        }
+                    }
+                }
+                Message::Update(update::Event::Status(status)) => self.status = status,
+                Message::Update(update::Event::Installing) => {
+                    self.installing = true;
+                    self.status = "installing verified files".into();
+                }
+                Message::Update(update::Event::Progress(progress)) => {
+                    self.progress = Some(progress)
+                }
+                Message::Updated(result) => {
+                    self.receiver = None;
+                    self.installing = false;
+                    match result {
+                        Ok(Some(manifest)) => {
+                            self.status = format!("ready to play, version {}", manifest.version);
+                            if let Some(game) = &mut self.installation {
+                                game.manifest = Some(Arc::new(manifest));
+                            }
+                            self.release = None;
+                            self.damaged.clear();
+                        }
+                        Ok(None) => {
+                            self.status = "download paused, prepared files are saved".into()
+                        }
+                        Err(error) => {
+                            self.status = error;
+                            self.error = true;
+                        }
+                    }
                 }
                 Message::Verify(Event::Error(error)) => {
                     self.receiver = None;
@@ -201,6 +352,17 @@ impl eframe::App for Launcher {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.receive();
         let busy = self.receiver.is_some();
+        let installed = self
+            .installation
+            .as_ref()
+            .is_some_and(|game| game.manifest.is_some());
+        let primary = if !installed {
+            "install game"
+        } else if self.release.is_some() {
+            "update"
+        } else {
+            "play"
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -231,8 +393,13 @@ impl eframe::App for Launcher {
                         let version = self
                             .installation
                             .as_ref()
-                            .map(|game| format!("japan · version {}", game.manifest.version))
-                            .unwrap_or_else(|| "japan · no game selected".into());
+                            .map(|game| {
+                                game.manifest
+                                    .as_ref()
+                                    .map(|manifest| format!("japan, version {}", manifest.version))
+                                    .unwrap_or_else(|| "japan, not installed".into())
+                            })
+                            .unwrap_or_else(|| "japan, no game selected".into());
                         ui.label(RichText::new(version).color(MUTED));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -240,37 +407,62 @@ impl eframe::App for Launcher {
                             .add_enabled(
                                 !busy && self.installation.is_some(),
                                 egui::Button::new(
-                                    RichText::new("play").color(Color32::from_rgb(30, 27, 22)),
+                                    RichText::new(primary).color(Color32::from_rgb(30, 27, 22)),
                                 )
                                 .fill(GOLD)
                                 .min_size(Vec2::new(144.0, 48.0)),
                             )
                             .clicked()
-                            && let Some(game) = &self.installation
                         {
-                            match game::launch(&game.root) {
-                                Ok(()) => {
-                                    self.status = "game client started".into();
-                                    self.error = false;
-                                }
-                                Err(error) => {
-                                    self.status = format!("{error:#}");
-                                    self.error = true;
+                            if self.release.is_some() {
+                                self.download(ctx);
+                            } else if self
+                                .installation
+                                .as_ref()
+                                .is_some_and(|game| game.manifest.is_none())
+                            {
+                                self.check_updates(ctx);
+                            } else if let Some(game) = &self.installation {
+                                match game::launch(&game.root) {
+                                    Ok(()) => {
+                                        self.status = "game client started".into();
+                                        self.error = false;
+                                    }
+                                    Err(error) => {
+                                        self.status = format!("{error:#}");
+                                        self.error = true;
+                                    }
                                 }
                             }
                         }
                         if busy {
-                            if self.progress.is_some() && ui.button("stop").clicked() {
+                            if ui
+                                .add_enabled(!self.installing, egui::Button::new("stop"))
+                                .clicked()
+                            {
                                 self.cancel.store(true, Ordering::Relaxed);
                             }
-                        } else if ui
-                            .add_enabled(
-                                self.installation.is_some(),
-                                egui::Button::new("check files"),
-                            )
-                            .clicked()
-                        {
-                            self.verify(ctx);
+                        } else {
+                            if ui
+                                .add_enabled(
+                                    self.installation.is_some(),
+                                    egui::Button::new("check updates"),
+                                )
+                                .clicked()
+                            {
+                                self.check_updates(ctx);
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.installation
+                                        .as_ref()
+                                        .is_some_and(|game| game.manifest.is_some()),
+                                    egui::Button::new("check files"),
+                                )
+                                .clicked()
+                            {
+                                self.verify(ctx);
+                            }
                         }
                     });
                 });
@@ -295,7 +487,7 @@ impl eframe::App for Launcher {
                     );
                     ui.label(
                         RichText::new(format!(
-                            "{} / {} files · {:.2} / {:.2} GB",
+                            "{} / {} files, {:.2} / {:.2} GB",
                             progress.checked,
                             progress.files,
                             progress.bytes as f64 / 1e9,
@@ -313,11 +505,7 @@ impl eframe::App for Launcher {
                         );
                     }
                 } else {
-                    ui.label(
-                        RichText::new("game downloads and updates are coming later")
-                            .size(12.0)
-                            .color(MUTED),
-                    );
+                    ui.label(RichText::new("beep beep boop boop").size(12.0).color(MUTED));
                 }
                 if let Some(game) = &self.installation {
                     ui.add(

@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod api;
 mod crc64;
+mod download;
 mod game;
+mod install;
 mod manifest;
 mod ui;
+mod update;
 mod verify;
 
 fn main() -> eframe::Result {
@@ -20,3 +24,6 @@ fn main() -> eframe::Result {
         Box::new(|cc| Ok(Box::new(ui::Launcher::new(cc)))),
     )
 }
+
+#[cfg(test)]
+mod test_support;
