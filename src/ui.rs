@@ -1,7 +1,8 @@
 use crate::{
     api::Release,
-    game, install,
+    game,
     manifest::Manifest,
+    state, storage,
     update::{self, Plan},
     verify::{self, Event, Progress},
 };
@@ -24,6 +25,8 @@ const GOLD: Color32 = Color32::from_rgb(215, 185, 124);
 struct Installation {
     root: PathBuf,
     manifest: Option<Arc<Manifest>>,
+    pending: Option<state::PendingUpdate>,
+    warning: Option<String>,
 }
 
 enum Message {
@@ -45,6 +48,7 @@ pub struct Launcher {
     installing: bool,
     release: Option<Arc<Release>>,
     damaged: HashSet<String>,
+    paused: bool,
 }
 
 impl Launcher {
@@ -87,9 +91,18 @@ impl Launcher {
             installing: false,
             release: None,
             damaged: HashSet::new(),
+            paused: false,
         };
-        if let Some(root) = game::discover() {
-            app.load(root, &cc.egui_ctx);
+        match state::Settings::load() {
+            Ok(settings) => {
+                if let Some(root) = settings.game_dir.or_else(game::discover) {
+                    app.load(root, &cc.egui_ctx);
+                }
+            }
+            Err(error) => {
+                app.status = format!("could not load settings: {}", storage::message(&error));
+                app.error = true;
+            }
         }
         app
     }
@@ -101,15 +114,24 @@ impl Launcher {
         self.error = false;
         self.progress = None;
         self.release = None;
+        self.paused = false;
         self.damaged.clear();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let result = (|| -> anyhow::Result<Installation> {
                 let root = root.canonicalize()?;
-                let manifest = update::installed(&root)?.map(Arc::new);
-                Ok(Installation { root, manifest })
+                let (manifest, pending) = update::restore(&root)?;
+                let warning = state::Settings::remember(&root)
+                    .err()
+                    .map(|error| format!("could not save settings: {}", storage::message(&error)));
+                Ok(Installation {
+                    root,
+                    manifest: manifest.map(Arc::new),
+                    pending,
+                    warning,
+                })
             })()
-            .map_err(|error| format!("{error:#}"));
+            .map_err(|error| storage::message(&error));
             let _ = sender.send(Message::Loaded(result));
             ctx.request_repaint();
         });
@@ -123,7 +145,6 @@ impl Launcher {
         let Some(manifest) = installation.manifest.clone() else {
             return;
         };
-        self.release = None;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
         let (sender, receiver) = mpsc::channel();
@@ -154,7 +175,6 @@ impl Launcher {
         let cancel = self.cancel.clone();
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
-        self.release = None;
         self.progress = None;
         self.status = "fetching manifest".into();
         self.error = false;
@@ -164,7 +184,7 @@ impl Launcher {
                 update::runtime()?.block_on(update::prepare(&root, &cancel, &damaged))
             })()
             .map(|(release, plan)| (Arc::new(release), plan))
-            .map_err(|error| format!("{error:#}"));
+            .map_err(|error| storage::message(&error));
             let _ = sender.send(Message::Prepared(result));
             ctx.request_repaint();
         });
@@ -199,7 +219,7 @@ impl Launcher {
                     },
                 ))
             })()
-            .map_err(|error| format!("{error:#}"));
+            .map_err(|error| storage::message(&error));
             let _ = sender.send(Message::Updated(result));
             ctx.request_repaint();
         });
@@ -237,14 +257,25 @@ impl Launcher {
                 Message::Loaded(result) => {
                     self.receiver = None;
                     match result {
-                        Ok(installation) => {
-                            self.status = if install::pending(&installation.root) {
-                                "unfinished update, check updates to recover before playing".into()
+                        Ok(mut installation) => {
+                            self.status = if let Some(pending) = installation.pending.take() {
+                                self.paused = true;
+                                self.damaged = pending.damaged;
+                                let status = format!(
+                                    "download paused, version {}; resume when ready",
+                                    pending.release.manifest.version
+                                );
+                                self.release = Some(pending.release);
+                                status
                             } else if installation.manifest.is_some() {
-                                "".into()
+                                String::new()
                             } else {
                                 "folder selected, ready to install".into()
                             };
+                            if let Some(warning) = installation.warning.take() {
+                                self.status = warning;
+                                self.error = true;
+                            }
                             self.installation = Some(installation);
                         }
                         Err(error) => {
@@ -285,17 +316,31 @@ impl Launcher {
                                 });
                             if plan.downloads.is_empty() && plan.removals.is_empty() && same_version
                             {
+                                self.release = None;
+                                self.paused = false;
                                 self.status = format!(
                                     "no changes found, version {}",
                                     release.manifest.version
                                 );
                             } else {
+                                self.paused = false;
                                 self.status = format!(
-                                    "version {}, {} files to download, {:.2} GB",
+                                    "version {}, {} files, {:.2} GB free, {:.2} GB needed",
                                     release.manifest.version,
                                     plan.downloads.len(),
-                                    plan.bytes as f64 / 1e9
+                                    plan.space.available as f64 / 1e9,
+                                    plan.space.required as f64 / 1e9
                                 );
+                                if let Err(error) = plan.space.ensure() {
+                                    self.status = storage::message(&error);
+                                    self.error = true;
+                                }
+                                self.progress = Some(Progress {
+                                    bytes: plan.space.reused,
+                                    total: plan.bytes,
+                                    files: plan.downloads.len(),
+                                    ..Progress::default()
+                                });
                                 self.release = Some(release);
                             }
                         }
@@ -327,12 +372,17 @@ impl Launcher {
                                 game.manifest = Some(Arc::new(manifest));
                             }
                             self.release = None;
+                            self.paused = false;
                             self.damaged.clear();
                         }
                         Ok(None) => {
+                            self.paused = true;
                             self.status = "download paused, prepared files are saved".into()
                         }
                         Err(error) => {
+                            self.paused = self.installation.as_ref().is_some_and(|game| {
+                                game.root.join(".better-azupro/pending.json").is_file()
+                            });
                             self.status = error;
                             self.error = true;
                         }
@@ -356,7 +406,9 @@ impl eframe::App for Launcher {
             .installation
             .as_ref()
             .is_some_and(|game| game.manifest.is_some());
-        let primary = if !installed {
+        let primary = if self.paused && self.release.is_some() {
+            "resume"
+        } else if !installed {
             "install game"
         } else if self.release.is_some() {
             "update"
@@ -429,7 +481,7 @@ impl eframe::App for Launcher {
                                         self.error = false;
                                     }
                                     Err(error) => {
-                                        self.status = format!("{error:#}");
+                                        self.status = storage::message(&error);
                                         self.error = true;
                                     }
                                 }

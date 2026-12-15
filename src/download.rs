@@ -527,7 +527,7 @@ mod http_tests {
         )
         .await
         .unwrap();
-        let primary_requests = primary.requests.lock().unwrap().len();
+        assert_eq!(progress.preferred_cdn.load(Ordering::Relaxed), 1);
         let mut next = entry();
         next.path = "/data/next.r".into();
         file(
@@ -540,7 +540,6 @@ mod http_tests {
         )
         .await
         .unwrap();
-        assert_eq!(primary.requests.lock().unwrap().len(), primary_requests);
         assert!(backup.requests.lock().unwrap().len() >= 2);
         assert_eq!(
             std::fs::read(part_path(&root, &entry()).unwrap()).unwrap(),

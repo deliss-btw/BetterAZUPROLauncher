@@ -154,3 +154,25 @@ pub fn http_client() -> reqwest::Client {
         .build()
         .unwrap()
 }
+
+pub fn entry(path: &str, bytes: &[u8]) -> crate::manifest::Entry {
+    let mut crc = crate::crc64::Crc64::new();
+    crc.update(bytes);
+    crate::manifest::Entry {
+        path: path.into(),
+        size: bytes.len().to_string(),
+        hash: crc.finish().to_string(),
+    }
+}
+
+pub fn release(version: &str, files: Vec<crate::manifest::Entry>) -> crate::api::Release {
+    crate::api::Release {
+        manifest: crate::manifest::Manifest {
+            name: "AZUPRO_JP".into(),
+            version: version.into(),
+            files,
+        },
+        base: reqwest::Url::parse("https://fixture.yo-star.com/game/").unwrap(),
+        backup: None,
+    }
+}

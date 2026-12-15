@@ -1,12 +1,12 @@
 use crate::{
     download::part_path,
     manifest::{Entry, Manifest, checked_path},
+    state, storage,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -24,8 +24,11 @@ struct Journal {
     committed: bool,
 }
 
-fn state_path(root: &Path, name: &str) -> Result<PathBuf> {
-    checked_path(root, &format!(".better-azupro/{name}"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    Clean,
+    RolledBack,
+    Committed,
 }
 
 pub fn lock(root: &Path) -> Result<File> {
@@ -38,40 +41,25 @@ pub fn lock(root: &Path) -> Result<File> {
         options.share_mode(0);
     }
     options
-        .open(state_path(root, "update.lock")?)
-        .context("another launcher is updating this folder")
+        .open(state::path(root, "update.lock")?)
+        .context("could not lock the game folder")
 }
 
 pub fn pending(root: &Path) -> bool {
     root.join(".better-azupro/journal.json").exists()
 }
 
-fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let temp = path.with_extension("new");
-    ensure!(
-        !fs::symlink_metadata(&temp).is_ok_and(|meta| meta.is_symlink()),
-        "linked metadata path"
-    );
-    let mut file = File::create(&temp)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(temp, path)?;
-    Ok(())
-}
-
 fn backup(root: &Path, entry: &Entry) -> Result<PathBuf> {
-    state_path(
+    state::path(
         root,
         &format!("backup/{}", entry.path.trim_start_matches('/')),
     )
 }
 
-pub fn recover(root: &Path) -> Result<()> {
-    let path = state_path(root, "journal.json")?;
+pub fn recover(root: &Path) -> Result<Recovery> {
+    let path = state::path(root, "journal.json")?;
     if !path.exists() {
-        return Ok(());
+        return Ok(Recovery::Clean);
     }
     ensure!(
         fs::metadata(&path)?.len() <= 32 * 1024 * 1024,
@@ -110,9 +98,9 @@ pub fn recover(root: &Path) -> Result<()> {
                 prune_empty(target.parent().unwrap(), root);
             }
         }
-        let manifest_path = state_path(root, "manifest.json")?;
+        let manifest_path = state::path(root, "manifest.json")?;
         if let Some(previous) = &journal.previous {
-            save_json(&manifest_path, previous)?;
+            storage::write_json(&manifest_path, previous)?;
         } else if manifest_path.exists() {
             fs::remove_file(manifest_path)?;
         }
@@ -124,8 +112,15 @@ pub fn recover(root: &Path) -> Result<()> {
             prune_empty(old.parent().unwrap(), &root.join(".better-azupro"));
         }
     }
+    if journal.committed {
+        state::clear_pending(root)?;
+    }
     fs::remove_file(path)?;
-    Ok(())
+    Ok(if journal.committed {
+        Recovery::Committed
+    } else {
+        Recovery::RolledBack
+    })
 }
 
 fn prune_empty(mut directory: &Path, root: &Path) {
@@ -146,9 +141,19 @@ pub fn apply(
     downloads: &[Entry],
     removals: &[Entry],
 ) -> Result<()> {
+    apply_with(root, manifest, downloads, removals, |_| Ok(()))
+}
+
+pub(crate) fn apply_with(
+    root: &Path,
+    manifest: &Manifest,
+    downloads: &[Entry],
+    removals: &[Entry],
+    mut checkpoint: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
     manifest.validate()?;
     ensure!(!pending(root), "an unfinished update needs recovery");
-    let previous_path = state_path(root, "manifest.json")?;
+    let previous_path = state::path(root, "manifest.json")?;
     let previous = if previous_path.exists() {
         Some(serde_json::from_reader(File::open(&previous_path)?)?)
     } else {
@@ -174,10 +179,10 @@ pub fn apply(
         changes,
         committed: false,
     };
-    let journal_path = state_path(root, "journal.json")?;
-    save_json(&journal_path, &journal)?;
+    let journal_path = state::path(root, "journal.json")?;
+    storage::write_json(&journal_path, &journal)?;
     let result = (|| -> Result<()> {
-        for change in &journal.changes {
+        for (index, change) in journal.changes.iter().enumerate() {
             let target = checked_path(root, &change.entry.path)?;
             if change.had_original {
                 let old = backup(root, &change.entry)?;
@@ -193,14 +198,15 @@ pub fn apply(
                 checked_path(root, &change.entry.path)?;
                 fs::rename(part_path(root, &change.entry)?, target)?;
             }
+            checkpoint(index)?;
         }
-        save_json(&previous_path, manifest)?;
+        storage::write_json(&previous_path, manifest)?;
         journal.committed = true;
-        save_json(&journal_path, &journal)?;
+        storage::write_json(&journal_path, &journal)?;
         Ok(())
     })();
     match result {
-        Ok(()) => recover(root),
+        Ok(()) => recover(root).map(|_| ()),
         Err(error) => {
             recover(root).context(format!("update failed ({error:#}); rollback also failed"))?;
             Err(error)
@@ -234,7 +240,7 @@ mod tests {
             }],
             committed: false,
         };
-        save_json(&state_path(&root, "journal.json").unwrap(), &journal).unwrap();
+        storage::write_json(&state::path(&root, "journal.json").unwrap(), &journal).unwrap();
         recover(&root).unwrap();
         assert_eq!(fs::read(root.join("game.bin")).unwrap(), b"old");
         assert_eq!(fs::read(part_path(&root, &entry).unwrap()).unwrap(), b"new");
@@ -311,7 +317,7 @@ mod tests {
             }],
             committed: false,
         };
-        save_json(&state_path(&root, "journal.json").unwrap(), &journal).unwrap();
+        storage::write_json(&state::path(&root, "journal.json").unwrap(), &journal).unwrap();
         recover(&root).unwrap();
         assert!(!root.join("new.bin").exists());
         assert_eq!(fs::read(part_path(&root, &entry).unwrap()).unwrap(), b"new");
@@ -371,7 +377,13 @@ mod tests {
             version: "2".into(),
             files: vec![entry.clone()],
         };
-        save_json(&state_path(&root, "manifest.json").unwrap(), &manifest).unwrap();
+        storage::write_json(&state::path(&root, "manifest.json").unwrap(), &manifest).unwrap();
+        state::save_pending(
+            &root,
+            std::sync::Arc::new(crate::test_support::release("2", vec![entry.clone()])),
+            std::collections::HashSet::new(),
+        )
+        .unwrap();
         let journal = Journal {
             previous: None,
             changes: vec![Change {
@@ -381,11 +393,12 @@ mod tests {
             }],
             committed: true,
         };
-        save_json(&state_path(&root, "journal.json").unwrap(), &journal).unwrap();
+        storage::write_json(&state::path(&root, "journal.json").unwrap(), &journal).unwrap();
         recover(&root).unwrap();
         assert_eq!(fs::read(root.join("game.bin")).unwrap(), b"new");
         assert_eq!(Manifest::load(&root).unwrap().version, "2");
         assert!(!old.exists());
         assert!(!pending(&root));
+        assert!(state::pending(&root).unwrap().is_none());
     }
 }

@@ -2,10 +2,13 @@
 
 mod api;
 mod crc64;
+mod disk;
 mod download;
 mod game;
 mod install;
 mod manifest;
+mod state;
+mod storage;
 mod ui;
 mod update;
 mod verify;
@@ -27,3 +30,6 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(test)]
+mod e2e;

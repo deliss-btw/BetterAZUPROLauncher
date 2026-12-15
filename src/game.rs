@@ -21,7 +21,10 @@ pub fn discover() -> Option<PathBuf> {
     })
 }
 
-pub fn ensure_stopped() -> Result<()> {
+pub fn ensure_stopped(root: &Path) -> Result<()> {
+    if !root.join("AzurPromiliaJP.exe").exists() {
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

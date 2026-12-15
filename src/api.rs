@@ -1,9 +1,10 @@
 use crate::manifest::{Entry, Manifest, relative_path};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[derive(Serialize, Deserialize)]
 pub struct Release {
     pub manifest: Manifest,
     pub base: Url,

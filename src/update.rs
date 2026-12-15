@@ -1,8 +1,10 @@
 use crate::{
     api::{self, Release},
+    disk::{self, Space},
     download::{self, Transfer},
     game, install,
     manifest::{Entry, Manifest, checked_path},
+    state,
     verify::Progress,
 };
 use anyhow::{Context, Result};
@@ -13,7 +15,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::task::JoinSet;
 
@@ -21,6 +23,7 @@ pub struct Plan {
     pub downloads: Vec<Entry>,
     pub removals: Vec<Entry>,
     pub bytes: u64,
+    pub space: Space,
 }
 
 pub enum Event {
@@ -81,12 +84,23 @@ impl Plan {
             .filter(|(path, _)| !new.contains(path))
             .map(|(_, entry)| entry.clone())
             .collect();
+        let space = Space::for_plan(root, &downloads, latest, cancel)?;
         Ok(Self {
+            space,
             downloads,
             removals,
             bytes,
         })
     }
+}
+
+pub fn restore(root: &Path) -> Result<(Option<Manifest>, Option<state::PendingUpdate>)> {
+    if install::pending(root) {
+        let _lock = install::lock(root)?;
+        game::ensure_stopped(root)?;
+        install::recover(root)?;
+    }
+    Ok((installed(root)?, state::pending(root)?))
 }
 
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -102,14 +116,30 @@ pub async fn prepare(
     damaged: &HashSet<String>,
 ) -> Result<(Release, Plan)> {
     let _lock = install::lock(root)?;
-    if install::pending(root) {
-        game::ensure_stopped()?;
-        install::recover(root)?;
-    }
+    let recovered = if install::pending(root) {
+        game::ensure_stopped(root)?;
+        install::recover(root)?
+    } else {
+        install::Recovery::Clean
+    };
+    let empty = HashSet::new();
+    let damaged = if recovered == install::Recovery::Committed {
+        &empty
+    } else {
+        damaged
+    };
     let client = api::client()?;
     let release = download::interrupt(cancel, api::latest(&client)).await??;
     let current = installed(root)?;
     let plan = Plan::build(root, current.as_ref(), &release.manifest, damaged, cancel)?;
+    if plan.downloads.is_empty()
+        && plan.removals.is_empty()
+        && current
+            .as_ref()
+            .is_some_and(|m| m.version == release.manifest.version)
+    {
+        state::clear_pending(root)?;
+    }
     Ok((release, plan))
 }
 
@@ -118,20 +148,51 @@ pub async fn run(
     release: Arc<Release>,
     damaged: &HashSet<String>,
     cancel: Arc<AtomicBool>,
+    send: impl FnMut(Event),
+) -> Result<Option<Manifest>> {
+    execute(root, release, damaged, cancel, send, api::client()?).await
+}
+
+pub(crate) async fn execute(
+    root: &Path,
+    release: Arc<Release>,
+    damaged: &HashSet<String>,
+    cancel: Arc<AtomicBool>,
+    send: impl FnMut(Event),
+    client: reqwest::Client,
+) -> Result<Option<Manifest>> {
+    execute_with(root, release, damaged, cancel, send, client, install::apply).await
+}
+
+pub(crate) async fn execute_with(
+    root: &Path,
+    release: Arc<Release>,
+    damaged: &HashSet<String>,
+    cancel: Arc<AtomicBool>,
     mut send: impl FnMut(Event),
+    client: reqwest::Client,
+    apply: impl FnOnce(&Path, &Manifest, &[Entry], &[Entry]) -> Result<()>,
 ) -> Result<Option<Manifest>> {
     let _lock = install::lock(root)?;
-    game::ensure_stopped()?;
-    install::recover(root)?;
+    game::ensure_stopped(root)?;
+    let recovered = install::recover(root)?;
+    let empty = HashSet::new();
+    let damaged = if recovered == install::Recovery::Committed {
+        &empty
+    } else {
+        damaged
+    };
     let current = installed(root)?;
     let plan = Plan::build(root, current.as_ref(), &release.manifest, damaged, &cancel)?;
+    plan.space.ensure()?;
+    state::save_pending(root, release.clone(), damaged.clone())?;
     let count = plan.downloads.len();
     drop(current);
     let mut queue = plan.downloads.iter();
     let transfer = Arc::new(Transfer::default());
-    let client = api::client()?;
     let mut tasks = JoinSet::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(120));
+    let mut checked_space = Instant::now();
     send(Event::Status("downloading game files".into()));
     loop {
         while !cancel.load(Ordering::Relaxed) && tasks.len() < 4 {
@@ -162,7 +223,18 @@ pub async fn run(
                     }
                 }
             }
-            _ = ticker.tick() => send(Event::Progress(snapshot(&transfer, plan.bytes, count))),
+            _ = ticker.tick() => {
+                if checked_space.elapsed() >= Duration::from_secs(1) {
+                    let free = disk::available(root).and_then(|available| Space { available, required: plan.space.reserve, ..Space::default() }.ensure());
+                    if let Err(error) = free {
+                        cancel.store(true, Ordering::Relaxed);
+                        while tasks.join_next().await.is_some() {}
+                        return Err(error);
+                    }
+                    checked_space = Instant::now();
+                }
+                send(Event::Progress(snapshot(&transfer, plan.bytes, count)));
+            },
         }
     }
     if cancel.load(Ordering::Relaxed) {
@@ -170,8 +242,8 @@ pub async fn run(
     }
     send(Event::Progress(snapshot(&transfer, plan.bytes, count)));
     send(Event::Installing);
-    game::ensure_stopped()?;
-    install::apply(root, &release.manifest, &plan.downloads, &plan.removals)?;
+    game::ensure_stopped(root)?;
+    apply(root, &release.manifest, &plan.downloads, &plan.removals)?;
     Ok(Some(release.manifest.clone()))
 }
 

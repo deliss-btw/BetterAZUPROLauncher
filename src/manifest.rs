@@ -7,14 +7,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Manifest {
     pub name: String,
     pub version: String,
     pub files: Vec<Entry>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Entry {
     pub path: String,
     pub hash: String,
