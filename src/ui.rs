@@ -35,6 +35,27 @@ fn folder_label(path: &Path) -> String {
     }
 }
 
+fn configure_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut style = egui::Style {
+        visuals: egui::Visuals::dark(),
+        ..Default::default()
+    };
+    style.visuals.panel_fill = Color32::from_rgb(22, 21, 20);
+    style.visuals.override_text_color = Some(PAPER);
+    style.visuals.selection.bg_fill = Color32::from_rgb(94, 79, 51);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 40, 36);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(58, 54, 46);
+    style.spacing.item_spacing = Vec2::new(12.0, 12.0);
+    style.spacing.button_padding = Vec2::new(16.0, 12.0);
+    for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
+        style
+            .text_styles
+            .insert(role, egui::FontId::proportional(16.0));
+    }
+    ctx.set_style_of(egui::Theme::Dark, style);
+}
+
 struct Installation {
     root: PathBuf,
     manifest: Option<Arc<Manifest>>,
@@ -82,21 +103,7 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = Color32::from_rgb(22, 21, 20);
-        style.visuals.override_text_color = Some(PAPER);
-        style.visuals.selection.bg_fill = Color32::from_rgb(94, 79, 51);
-        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 40, 36);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(58, 54, 46);
-        style.spacing.item_spacing = Vec2::new(12.0, 12.0);
-        style.spacing.button_padding = Vec2::new(16.0, 12.0);
-        for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
-            style
-                .text_styles
-                .insert(role, egui::FontId::proportional(16.0));
-        }
-        cc.egui_ctx.set_style(style);
+        configure_style(&cc.egui_ctx);
         let (launcher_sender, launcher_receiver) = mpsc::channel();
         let mut app = Self {
             installation: None,
@@ -613,7 +620,7 @@ impl eframe::App for Launcher {
                                 }
                                 ui.close();
                             }
-                            if ui.button("third-party licenses").clicked() {
+                            if ui.button("licenses").clicked() {
                                 if let Err(error) = diagnostics::open_licenses() {
                                     self.status = diagnostics::report("open licenses", &error);
                                     self.error = true;
@@ -800,5 +807,37 @@ impl Drop for Launcher {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.launcher_cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_style_survives_system_theme_changes() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    system_theme: Some(theme),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            configure_style(&ctx);
+            let _ = ctx.run(
+                egui::RawInput {
+                    system_theme: Some(egui::Theme::Light),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            let style = ctx.style();
+            assert!(style.visuals.dark_mode);
+            assert_eq!(style.visuals.override_text_color, Some(PAPER));
+            assert_eq!(style.spacing.button_padding, Vec2::new(16.0, 12.0));
+            assert_eq!(style.text_styles[&egui::TextStyle::Button].size, 16.0);
+        }
     }
 }

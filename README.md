@@ -10,4 +10,7 @@ to build from source run:
 cargo run --release
 ```
 
+the launcher's source code is licensed under [MIT](LICENSE). 
+dependency licenses are listed in [third-party notices](THIRD-PARTY-NOTICES.txt).
+
 the game and its assets belong to their respective owners.

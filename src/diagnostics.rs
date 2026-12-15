@@ -143,8 +143,15 @@ pub fn open_folder() -> Result<()> {
 pub fn open_licenses() -> Result<()> {
     let folder = crate::state::directory()?;
     fs::create_dir_all(&folder)?;
-    let path = folder.join("THIRD-PARTY-NOTICES.txt");
-    fs::write(&path, include_str!("../THIRD-PARTY-NOTICES.txt"))?;
+    let path = folder.join("LICENSES.txt");
+    fs::write(
+        &path,
+        format!(
+            "{}\n\n{}",
+            include_str!("../LICENSE"),
+            include_str!("../THIRD-PARTY-NOTICES.txt")
+        ),
+    )?;
     open(&path)
 }
 
