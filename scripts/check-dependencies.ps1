@@ -59,13 +59,13 @@ try {
         $original = [IO.File]::ReadAllText($license.FullName).Replace("`r`n", "`n").Trim()
         $text += "`n================================================================================`nembedded fonts / $($license.Name)`n`n$original`n"
     }
-    [IO.File]::WriteAllText($output, $text, $encoding)
+    [IO.File]::WriteAllText($output, [regex]::Replace($text, '(?m)[ \t]+$', ''), $encoding)
 
     $notices = Join-Path $repository 'THIRD-PARTY-NOTICES.txt'
     if ($Check) {
         if (!(Test-Path -LiteralPath $notices) -or
             [IO.File]::ReadAllText($output) -cne [IO.File]::ReadAllText($notices)) {
-            throw 'dependency notices changed; run scripts/check-dependencies.ps1 locally and commit the result'
+            throw 'dependency notices changed'
         }
     } else {
         Copy-Item -LiteralPath $output -Destination $notices

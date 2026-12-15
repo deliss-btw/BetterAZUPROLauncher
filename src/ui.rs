@@ -1,6 +1,6 @@
 use crate::{
     api::Release,
-    diagnostics, game,
+    diagnostics, game, launcher_update,
     manifest::Manifest,
     state,
     update::{self, Plan},
@@ -13,7 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, Sender},
     },
     thread,
 };
@@ -50,6 +50,12 @@ enum Message {
     Updated(Result<Option<Manifest>, String>),
 }
 
+enum LauncherMessage {
+    Checked(Result<Option<launcher_update::Available>, String>),
+    Progress(u64, u64),
+    Prepared(Result<launcher_update::Prepared, String>),
+}
+
 pub struct Launcher {
     installation: Option<Installation>,
     cover: Option<egui::TextureHandle>,
@@ -62,6 +68,16 @@ pub struct Launcher {
     release: Option<Arc<Release>>,
     damaged: HashSet<String>,
     paused: bool,
+    launcher_sender: Sender<LauncherMessage>,
+    launcher_receiver: Receiver<LauncherMessage>,
+    launcher_release: Option<launcher_update::Available>,
+    launcher_status: String,
+    launcher_busy: bool,
+    launcher_downloading: bool,
+    launcher_progress: Option<(u64, u64)>,
+    launcher_cancel: Arc<AtomicBool>,
+    launcher_prepared: Option<launcher_update::Prepared>,
+    startup_frames: u8,
 }
 
 impl Launcher {
@@ -81,6 +97,7 @@ impl Launcher {
                 .insert(role, egui::FontId::proportional(16.0));
         }
         cc.egui_ctx.set_style(style);
+        let (launcher_sender, launcher_receiver) = mpsc::channel();
         let mut app = Self {
             installation: None,
             cover: image::load_from_memory(include_bytes!("../assets/cover.png"))
@@ -105,6 +122,16 @@ impl Launcher {
             release: None,
             damaged: HashSet::new(),
             paused: false,
+            launcher_sender,
+            launcher_receiver,
+            launcher_release: None,
+            launcher_status: String::new(),
+            launcher_busy: false,
+            launcher_downloading: false,
+            launcher_progress: None,
+            launcher_cancel: Arc::new(AtomicBool::new(false)),
+            launcher_prepared: None,
+            startup_frames: 0,
         };
         match state::Settings::load() {
             Ok(settings) => {
@@ -124,7 +151,103 @@ impl Launcher {
             app.status = format!("could not write the diagnostic log: {error}");
             app.error = true;
         }
+        app.check_launcher(&cc.egui_ctx);
+        if std::env::args_os().any(|arg| arg == "--launcher-update-failed") {
+            app.launcher_status =
+                "the launcher update failed; the previous version was restored".into();
+        }
         app
+    }
+
+    fn check_launcher(&mut self, ctx: &egui::Context) {
+        if self.launcher_busy {
+            return;
+        }
+        self.launcher_busy = true;
+        self.launcher_status = "checking launcher updates".into();
+        let sender = self.launcher_sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> anyhow::Result<_> {
+                update::runtime()?.block_on(launcher_update::latest())
+            })()
+            .map_err(|error| diagnostics::report("launcher check", &error));
+            let _ = sender.send(LauncherMessage::Checked(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_launcher(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.launcher_release.clone() else {
+            return;
+        };
+        if self.launcher_busy || self.receiver.is_some() {
+            return;
+        }
+        self.launcher_busy = true;
+        self.launcher_downloading = true;
+        self.launcher_status = "downloading launcher update".into();
+        self.launcher_progress = None;
+        self.launcher_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.launcher_cancel.clone();
+        let sender = self.launcher_sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> anyhow::Result<_> {
+                update::runtime()?.block_on(launcher_update::prepare(
+                    release,
+                    &cancel,
+                    |bytes, total| {
+                        let _ = sender.send(LauncherMessage::Progress(bytes, total));
+                        ctx.request_repaint();
+                    },
+                ))
+            })()
+            .map_err(|error| diagnostics::report("launcher download", &error));
+            let _ = sender.send(LauncherMessage::Prepared(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn receive_launcher(&mut self, ctx: &egui::Context) {
+        for message in self.launcher_receiver.try_iter() {
+            match message {
+                LauncherMessage::Checked(result) => {
+                    self.launcher_busy = false;
+                    match result {
+                        Ok(release) => {
+                            self.launcher_status = release
+                                .as_ref()
+                                .map(|release| format!("launcher {} is available", release.version))
+                                .unwrap_or_else(|| "the launcher is up to date".into());
+                            self.launcher_release = release;
+                        }
+                        Err(error) => {
+                            self.launcher_status =
+                                format!("could not check launcher updates: {error}")
+                        }
+                    }
+                }
+                LauncherMessage::Progress(bytes, total) => {
+                    self.launcher_progress = Some((bytes, total))
+                }
+                LauncherMessage::Prepared(result) => {
+                    self.launcher_busy = false;
+                    self.launcher_downloading = false;
+                    self.launcher_progress = None;
+                    match result {
+                        Ok(prepared) => {
+                            self.launcher_prepared = Some(prepared);
+                            self.launcher_status = "restarting the launcher".into();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(error) => {
+                            self.launcher_status = format!("could not update the launcher: {error}")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn load(&mut self, root: PathBuf, ctx: &egui::Context) {
@@ -433,7 +556,18 @@ impl Launcher {
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.receive();
-        let busy = self.receiver.is_some();
+        self.receive_launcher(ctx);
+        if self.startup_frames < 2 {
+            self.startup_frames += 1;
+            if self.startup_frames == 2 {
+                launcher_update::announce_ready();
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        let busy = self.receiver.is_some()
+            || self.launcher_downloading
+            || self.launcher_prepared.is_some();
         let installed = self
             .installation
             .as_ref()
@@ -460,6 +594,18 @@ impl eframe::App for Launcher {
                     ui.label(RichText::new("/ jp").color(GOLD));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("help", |ui| {
+                            ui.label(format!("launcher {}", env!("CARGO_PKG_VERSION")));
+                            ui.label(&self.launcher_status);
+                            if ui
+                                .add_enabled(
+                                    !self.launcher_busy,
+                                    egui::Button::new("check launcher updates"),
+                                )
+                                .clicked()
+                            {
+                                self.check_launcher(ctx);
+                            }
+                            ui.separator();
                             if ui.button("open logs folder").clicked() {
                                 if let Err(error) = diagnostics::open_folder() {
                                     self.status = diagnostics::report("open logs", &error);
@@ -475,6 +621,24 @@ impl eframe::App for Launcher {
                                 ui.close();
                             }
                         });
+                        if self.launcher_release.is_some() && !self.launcher_downloading {
+                            if ui
+                                .add_enabled(
+                                    !busy && !self.launcher_busy,
+                                    egui::Button::new("update and restart"),
+                                )
+                                .clicked()
+                            {
+                                self.update_launcher(ctx);
+                            }
+                        } else if let Some((bytes, total)) = self.launcher_progress {
+                            ui.label(format!(
+                                "launcher update: {:.0}%",
+                                bytes as f64 * 100.0 / total as f64
+                            ));
+                        } else if self.launcher_downloading {
+                            ui.label("downloading launcher update");
+                        }
                         if ui
                             .add_enabled(!busy, egui::Button::new("game folder"))
                             .clicked()
@@ -541,10 +705,17 @@ impl eframe::App for Launcher {
                         }
                         if busy {
                             if ui
-                                .add_enabled(!self.installing, egui::Button::new("stop"))
+                                .add_enabled(
+                                    !self.installing && self.launcher_prepared.is_none(),
+                                    egui::Button::new("stop"),
+                                )
                                 .clicked()
                             {
-                                self.cancel.store(true, Ordering::Relaxed);
+                                if self.launcher_downloading {
+                                    self.launcher_cancel.store(true, Ordering::Relaxed);
+                                } else {
+                                    self.cancel.store(true, Ordering::Relaxed);
+                                }
                             }
                         } else {
                             if ui
@@ -628,5 +799,6 @@ impl eframe::App for Launcher {
 impl Drop for Launcher {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.launcher_cancel.store(true, Ordering::Relaxed);
     }
 }

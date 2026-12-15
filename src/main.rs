@@ -2,11 +2,13 @@
 
 mod api;
 mod crc64;
+mod crypto;
 mod diagnostics;
 mod disk;
 mod download;
 mod game;
 mod install;
+mod launcher_update;
 mod manifest;
 mod state;
 mod storage;
@@ -16,6 +18,13 @@ mod verify;
 
 fn main() -> eframe::Result {
     diagnostics::init();
+    if let Some(result) = launcher_update::helper_mode() {
+        if let Err(error) = result {
+            diagnostics::error("launcher updater", &error);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 720.0])

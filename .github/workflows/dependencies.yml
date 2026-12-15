@@ -22,6 +22,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: dependency-notices-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   dependencies:
     runs-on: windows-latest
@@ -35,4 +39,46 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable install cargo-about --version 0.9.3 --locked --features cli
       - name: check vulnerabilities and licenses
-        run: ./scripts/check-dependencies.ps1 -Check
+        run: ./scripts/check-dependencies.ps1
+      - name: save generated notices
+        uses: actions/upload-artifact@v7
+        with:
+          name: dependency-notices
+          path: THIRD-PARTY-NOTICES.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  update-notices:
+    needs: dependencies
+    if: github.event_name != 'pull_request' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: dependency-notices
+      - name: update dependency notices
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          ref="refs/heads/$TARGET_BRANCH"
+          current=$(git ls-remote origin "$ref" | cut -f1)
+          if [ "$current" != "$EXPECTED_SHA" ]; then
+            echo "branch changed; skipping an outdated result"
+            exit 0
+          fi
+          git add -- THIRD-PARTY-NOTICES.txt
+          if git diff --cached --quiet; then
+            echo "dependency notices are already current"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'update dependency notices'
+          git push origin "HEAD:$ref"
