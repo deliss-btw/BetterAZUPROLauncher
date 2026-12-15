@@ -1,0 +1,33 @@
+name: build windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: set up rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: test
+        run: cargo +stable test --locked
+
+      - name: build
+        run: cargo +stable build --release --locked
+
+      - name: upload exe
+        uses: actions/upload-artifact@v7
+        with:
+          name: better-azupro-launcher-windows-x64
+          path: target/release/better-azupro-launcher.exe
+          if-no-files-found: error
+          retention-days: 14
