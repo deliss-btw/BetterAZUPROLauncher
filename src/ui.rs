@@ -9,7 +9,7 @@ use crate::{
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -21,6 +21,19 @@ use std::{
 const PAPER: Color32 = Color32::from_rgb(239, 233, 222);
 const MUTED: Color32 = Color32::from_rgb(170, 163, 152);
 const GOLD: Color32 = Color32::from_rgb(215, 185, 124);
+
+fn folder_label(path: &Path) -> String {
+    let text = path.display().to_string();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = text.strip_prefix(r"\\?\")
+        && local.as_bytes().get(1) == Some(&b':')
+    {
+        local.to_owned()
+    } else {
+        text
+    }
+}
 
 struct Installation {
     root: PathBuf,
@@ -601,7 +614,7 @@ impl eframe::App for Launcher {
                 if let Some(game) = &self.installation {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(game.root.display().to_string())
+                            RichText::new(folder_label(&game.root))
                                 .size(12.0)
                                 .color(MUTED),
                         )
