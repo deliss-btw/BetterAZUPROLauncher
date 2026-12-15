@@ -205,7 +205,9 @@ pub(crate) async fn execute_with(
             let cancel = cancel.clone();
             let transfer = transfer.clone();
             tasks.spawn(async move {
-                download::file(&client, &urls, &root, &entry, &cancel, &transfer).await
+                download::file(&client, &urls, &root, &entry, &cancel, &transfer)
+                    .await
+                    .with_context(|| format!("could not download {}", entry.path))
             });
         }
         if tasks.is_empty() {

@@ -1,0 +1,15 @@
+third-party notices
+
+these licenses cover the dependencies listed below, not the launcher's own code.
+game artwork belongs to its respective owners and is not licensed by this file.
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

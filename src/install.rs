@@ -66,6 +66,14 @@ pub fn recover(root: &Path) -> Result<Recovery> {
         "invalid update journal"
     );
     let journal: Journal = serde_json::from_reader(File::open(&path)?)?;
+    crate::diagnostics::record(
+        "recovery",
+        if journal.committed {
+            "cleaning up a committed update"
+        } else {
+            "rolling back an interrupted update"
+        },
+    );
     if !journal.committed {
         for change in journal.changes.iter().rev() {
             let target = checked_path(root, &change.entry.path)?;
@@ -116,6 +124,7 @@ pub fn recover(root: &Path) -> Result<Recovery> {
         state::clear_pending(root)?;
     }
     fs::remove_file(path)?;
+    crate::diagnostics::record("recovery", "finished");
     Ok(if journal.committed {
         Recovery::Committed
     } else {
@@ -181,6 +190,14 @@ pub(crate) fn apply_with(
     };
     let journal_path = state::path(root, "journal.json")?;
     storage::write_json(&journal_path, &journal)?;
+    crate::diagnostics::record(
+        "install",
+        &format!(
+            "committing version {}, {} changes",
+            manifest.version,
+            journal.changes.len()
+        ),
+    );
     let result = (|| -> Result<()> {
         for (index, change) in journal.changes.iter().enumerate() {
             let target = checked_path(root, &change.entry.path)?;
@@ -208,6 +225,7 @@ pub(crate) fn apply_with(
     match result {
         Ok(()) => recover(root).map(|_| ()),
         Err(error) => {
+            crate::diagnostics::error("install", &error);
             recover(root).context(format!("update failed ({error:#}); rollback also failed"))?;
             Err(error)
         }

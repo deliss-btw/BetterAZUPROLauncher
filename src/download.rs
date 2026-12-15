@@ -135,6 +135,14 @@ pub async fn file(
         let mut response = match response {
             Ok(response) => response,
             Err(error) => {
+                crate::diagnostics::record(
+                    "download retry",
+                    &format!(
+                        "{} at byte {offset}, attempt {}: {error}",
+                        entry.path,
+                        attempt + 1
+                    ),
+                );
                 progress.failover(cdn, urls.len());
                 if attempt == 3 {
                     return Err(error.into());
@@ -142,6 +150,13 @@ pub async fn file(
                 continue;
             }
         };
+        if !response.status().is_success() {
+            crate::diagnostics::http("download", response.url(), response.status());
+            crate::diagnostics::record(
+                "download retry",
+                &format!("{} at byte {offset}, attempt {}", entry.path, attempt + 1),
+            );
+        }
         if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             reset(&mut file, &mut offset, &mut crc, progress).await?;
             continue;
@@ -194,6 +209,10 @@ pub async fn file(
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => break,
                 Ok(Err(error)) => {
+                    crate::diagnostics::record(
+                        "download interrupted",
+                        &format!("{} at byte {offset}: {error}", entry.path),
+                    );
                     network_error = Some(error.into());
                     break;
                 }
@@ -226,6 +245,7 @@ pub async fn file(
             return Ok(());
         }
         if offset == size {
+            crate::diagnostics::record("crc64 mismatch", &entry.path);
             reset(&mut file, &mut offset, &mut crc, progress).await?;
             validator = None;
             if attempt == 3 {

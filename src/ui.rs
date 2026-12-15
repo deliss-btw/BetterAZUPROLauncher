@@ -1,8 +1,8 @@
 use crate::{
     api::Release,
-    game,
+    diagnostics, game,
     manifest::Manifest,
-    state, storage,
+    state,
     update::{self, Plan},
     verify::{self, Event, Progress},
 };
@@ -100,14 +100,22 @@ impl Launcher {
                 }
             }
             Err(error) => {
-                app.status = format!("could not load settings: {}", storage::message(&error));
+                app.status = format!(
+                    "could not load settings: {}",
+                    diagnostics::report("settings", &error)
+                );
                 app.error = true;
             }
+        }
+        if let Some(error) = diagnostics::failure() {
+            app.status = format!("could not write the diagnostic log: {error}");
+            app.error = true;
         }
         app
     }
 
     fn load(&mut self, root: PathBuf, ctx: &egui::Context) {
+        diagnostics::record("load", &root.display().to_string());
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         self.status = "reading the installed version".into();
@@ -121,9 +129,12 @@ impl Launcher {
             let result = (|| -> anyhow::Result<Installation> {
                 let root = root.canonicalize()?;
                 let (manifest, pending) = update::restore(&root)?;
-                let warning = state::Settings::remember(&root)
-                    .err()
-                    .map(|error| format!("could not save settings: {}", storage::message(&error)));
+                let warning = state::Settings::remember(&root).err().map(|error| {
+                    format!(
+                        "could not save settings: {}",
+                        diagnostics::report("settings", &error)
+                    )
+                });
                 Ok(Installation {
                     root,
                     manifest: manifest.map(Arc::new),
@@ -131,7 +142,7 @@ impl Launcher {
                     warning,
                 })
             })()
-            .map_err(|error| storage::message(&error));
+            .map_err(|error| diagnostics::report("load", &error));
             let _ = sender.send(Message::Loaded(result));
             ctx.request_repaint();
         });
@@ -142,6 +153,7 @@ impl Launcher {
             return;
         };
         let root = installation.root.clone();
+        diagnostics::record("verify", &root.display().to_string());
         let Some(manifest) = installation.manifest.clone() else {
             return;
         };
@@ -159,6 +171,7 @@ impl Launcher {
                 ctx.request_repaint();
             });
             if let Err(error) = result {
+                diagnostics::error("verify", &error);
                 let _ = sender.send(Message::Verify(Event::Error(format!("{error:#}"))));
                 ctx.request_repaint();
             }
@@ -170,6 +183,7 @@ impl Launcher {
             return;
         };
         let root = installation.root.clone();
+        diagnostics::record("check updates", &root.display().to_string());
         let damaged = self.damaged.clone();
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
@@ -184,7 +198,7 @@ impl Launcher {
                 update::runtime()?.block_on(update::prepare(&root, &cancel, &damaged))
             })()
             .map(|(release, plan)| (Arc::new(release), plan))
-            .map_err(|error| storage::message(&error));
+            .map_err(|error| diagnostics::report("check updates", &error));
             let _ = sender.send(Message::Prepared(result));
             ctx.request_repaint();
         });
@@ -195,6 +209,7 @@ impl Launcher {
             return;
         };
         let root = installation.root.clone();
+        diagnostics::record("download", &root.display().to_string());
         let release = release.clone();
         let damaged = self.damaged.clone();
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -219,7 +234,7 @@ impl Launcher {
                     },
                 ))
             })()
-            .map_err(|error| storage::message(&error));
+            .map_err(|error| diagnostics::report("download", &error));
             let _ = sender.send(Message::Updated(result));
             ctx.request_repaint();
         });
@@ -253,6 +268,7 @@ impl Launcher {
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
         for message in messages {
+            let previous_status = self.status.clone();
             match message {
                 Message::Loaded(result) => {
                     self.receiver = None;
@@ -332,7 +348,7 @@ impl Launcher {
                                     plan.space.required as f64 / 1e9
                                 );
                                 if let Err(error) = plan.space.ensure() {
-                                    self.status = storage::message(&error);
+                                    self.status = diagnostics::report("disk space", &error);
                                     self.error = true;
                                 }
                                 self.progress = Some(Progress {
@@ -394,6 +410,9 @@ impl Launcher {
                     self.error = true;
                 }
             }
+            if self.status != previous_status && !self.status.is_empty() {
+                diagnostics::record(if self.error { "error" } else { "status" }, &self.status);
+            }
         }
     }
 }
@@ -427,6 +446,22 @@ impl eframe::App for Launcher {
                     ui.label(RichText::new("Better AZUPRO").size(20.0));
                     ui.label(RichText::new("/ jp").color(GOLD));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("help", |ui| {
+                            if ui.button("open logs folder").clicked() {
+                                if let Err(error) = diagnostics::open_folder() {
+                                    self.status = diagnostics::report("open logs", &error);
+                                    self.error = true;
+                                }
+                                ui.close();
+                            }
+                            if ui.button("third-party licenses").clicked() {
+                                if let Err(error) = diagnostics::open_licenses() {
+                                    self.status = diagnostics::report("open licenses", &error);
+                                    self.error = true;
+                                }
+                                ui.close();
+                            }
+                        });
                         if ui
                             .add_enabled(!busy, egui::Button::new("game folder"))
                             .clicked()
@@ -477,11 +512,15 @@ impl eframe::App for Launcher {
                             } else if let Some(game) = &self.installation {
                                 match game::launch(&game.root) {
                                     Ok(()) => {
+                                        diagnostics::record(
+                                            "play",
+                                            &game.root.display().to_string(),
+                                        );
                                         self.status = "game client started".into();
                                         self.error = false;
                                     }
                                     Err(error) => {
-                                        self.status = storage::message(&error);
+                                        self.status = diagnostics::report("play", &error);
                                         self.error = true;
                                     }
                                 }

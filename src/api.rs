@@ -97,8 +97,9 @@ async fn request<T: DeserializeOwned>(
             "application/json;charset=UTF-8",
         )
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    crate::diagnostics::http("api", response.url(), response.status());
+    let response = response.error_for_status()?;
     let bytes = read_response(response, 2 * 1024 * 1024).await?;
     let envelope: Envelope = serde_json::from_slice(&bytes)?;
     ensure!(
@@ -171,8 +172,9 @@ async fn fetch_manifest(client: &Client, address: &str, version: &str) -> Result
         .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    crate::diagnostics::http("manifest", response.url(), response.status());
+    let response = response.error_for_status()?;
     let bytes = read_response(response, 32 * 1024 * 1024).await?;
     parse(&bytes, &url, version)
 }

@@ -1,0 +1,38 @@
+name: check dependencies
+
+on:
+  push:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - scripts/**
+      - THIRD-PARTY-NOTICES.txt
+      - .github/workflows/dependencies.yml
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - scripts/**
+      - THIRD-PARTY-NOTICES.txt
+      - .github/workflows/dependencies.yml
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: set up rust
+        run: rustup update stable
+      - name: install audit tools
+        run: |
+          cargo +stable install cargo-audit --version 0.23.0 --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable install cargo-about --version 0.9.3 --locked --features cli
+      - name: check vulnerabilities and licenses
+        run: ./scripts/check-dependencies.ps1 -Check

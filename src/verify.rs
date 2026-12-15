@@ -74,6 +74,17 @@ pub fn run(
         }
         if !matches!(result, Ok(true)) {
             progress.damaged += 1;
+            if progress.damaged <= 100 {
+                match result {
+                    Err(error) => {
+                        crate::diagnostics::record("verify", &format!("{}: {error:#}", entry.path))
+                    }
+                    _ => crate::diagnostics::record(
+                        "verify",
+                        &format!("{}: size or crc64 mismatch", entry.path),
+                    ),
+                }
+            }
             damaged.push(entry.path.clone());
         }
         progress.bytes = start + expected;
@@ -83,6 +94,13 @@ pub fn run(
             last_update = Instant::now();
         }
     }
+    crate::diagnostics::record(
+        "verify",
+        &format!(
+            "{} files checked, {} need repair (first 100 logged)",
+            progress.checked, progress.damaged
+        ),
+    );
     send(Event::Finished(progress, damaged));
     Ok(())
 }

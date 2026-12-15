@@ -12,11 +12,14 @@ pub struct Settings {
     pub game_dir: Option<PathBuf>,
 }
 
+pub fn directory() -> Result<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").context("could not find the settings folder")?;
+    Ok(PathBuf::from(local).join("BetterAZUPROLauncher"))
+}
+
 impl Settings {
     fn path() -> Result<PathBuf> {
-        let local =
-            std::env::var_os("LOCALAPPDATA").context("could not find the settings folder")?;
-        Ok(PathBuf::from(local).join("BetterAZUPROLauncher/settings.json"))
+        Ok(directory()?.join("settings.json"))
     }
 
     pub fn load() -> Result<Self> {

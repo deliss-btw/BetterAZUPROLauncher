@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+THIRD-PARTY-NOTICES.txt text eol=lf
+scripts/licenses.hbs text eol=lf
