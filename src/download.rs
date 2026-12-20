@@ -20,6 +20,7 @@ use tokio::{
 
 #[derive(Default)]
 pub struct Transfer {
+    pub network: AtomicU64,
     pub bytes: AtomicU64,
     pub completed: AtomicUsize,
     pub current: Mutex<String>,
@@ -225,6 +226,9 @@ pub async fn file(
                 offset - start + chunk.len() as u64 <= response_size,
                 "CDN sent too many bytes"
             );
+            progress
+                .network
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
             file.write_all(&chunk).await?;
             crc.update(&chunk);
             offset += chunk.len() as u64;

@@ -251,6 +251,7 @@ pub(crate) async fn execute_with(
 
 fn snapshot(transfer: &Transfer, total: u64, files: usize) -> Progress {
     Progress {
+        network: transfer.network.load(Ordering::Relaxed),
         bytes: transfer.bytes.load(Ordering::Relaxed),
         total,
         checked: transfer.completed.load(Ordering::Relaxed),

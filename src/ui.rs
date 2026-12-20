@@ -16,6 +16,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread,
+    time::Instant,
 };
 
 const PAPER: Color32 = Color32::from_rgb(239, 233, 222);
@@ -99,6 +100,8 @@ pub struct Launcher {
     launcher_cancel: Arc<AtomicBool>,
     launcher_prepared: Option<launcher_update::Prepared>,
     startup_frames: u8,
+    transfer_sample: Option<(Instant, u64)>,
+    transfer_speed: f64,
 }
 
 impl Launcher {
@@ -139,6 +142,8 @@ impl Launcher {
             launcher_cancel: Arc::new(AtomicBool::new(false)),
             launcher_prepared: None,
             startup_frames: 0,
+            transfer_sample: None,
+            transfer_speed: 0.0,
         };
         match state::Settings::load() {
             Ok(settings) => {
@@ -292,6 +297,7 @@ impl Launcher {
     }
 
     fn verify(&mut self, ctx: &egui::Context) {
+        self.transfer_sample = None;
         let Some(installation) = &self.installation else {
             return;
         };
@@ -322,6 +328,7 @@ impl Launcher {
     }
 
     fn check_updates(&mut self, ctx: &egui::Context) {
+        self.transfer_sample = None;
         let Some(installation) = &self.installation else {
             return;
         };
@@ -348,6 +355,8 @@ impl Launcher {
     }
 
     fn download(&mut self, ctx: &egui::Context) {
+        self.transfer_sample = Some((Instant::now(), 0));
+        self.transfer_speed = 0.0;
         let (Some(installation), Some(release)) = (&self.installation, &self.release) else {
             return;
         };
@@ -450,7 +459,7 @@ impl Launcher {
                     self.error = progress.damaged > 0;
                     self.status = if self.error {
                         format!(
-                            "files needing repair: {}, check updates to download replacements",
+                            "files needing repair: {}, select repair files to continue",
                             progress.damaged
                         )
                     } else {
@@ -519,6 +528,16 @@ impl Launcher {
                     self.status = "installing verified files".into();
                 }
                 Message::Update(update::Event::Progress(progress)) => {
+                    let now = Instant::now();
+                    if let Some((time, bytes)) = self.transfer_sample {
+                        let elapsed = now.duration_since(time).as_secs_f64();
+                        if elapsed >= 0.5 {
+                            let speed = progress.network.saturating_sub(bytes) as f64 / elapsed;
+                            let weight = 1.0 - (-elapsed / 3.0).exp();
+                            self.transfer_speed += weight * (speed - self.transfer_speed);
+                            self.transfer_sample = Some((now, progress.network));
+                        }
+                    }
                     self.progress = Some(progress)
                 }
                 Message::Updated(result) => {
@@ -581,6 +600,8 @@ impl eframe::App for Launcher {
             .is_some_and(|game| game.manifest.is_some());
         let primary = if self.paused && self.release.is_some() {
             "resume"
+        } else if !self.damaged.is_empty() {
+            "repair files"
         } else if !installed {
             "install game"
         } else if self.release.is_some() {
@@ -687,10 +708,11 @@ impl eframe::App for Launcher {
                         {
                             if self.release.is_some() {
                                 self.download(ctx);
-                            } else if self
-                                .installation
-                                .as_ref()
-                                .is_some_and(|game| game.manifest.is_none())
+                            } else if !self.damaged.is_empty()
+                                || self
+                                    .installation
+                                    .as_ref()
+                                    .is_some_and(|game| game.manifest.is_none())
                             {
                                 self.check_updates(ctx);
                             } else if let Some(game) = &self.installation {
@@ -778,6 +800,28 @@ impl eframe::App for Launcher {
                         .size(12.0)
                         .color(MUTED),
                     );
+                    if busy
+                        && self.transfer_sample.is_some()
+                        && !self.installing
+                        && self.release.is_some()
+                    {
+                        let remaining = progress.total.saturating_sub(progress.bytes);
+                        let eta = if self.transfer_speed >= 1024.0 {
+                            let seconds = (remaining as f64 / self.transfer_speed).ceil() as u64;
+                            format!("about {}m {}s remaining", seconds / 60, seconds % 60)
+                        } else {
+                            "estimating time remaining".into()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.1} MB/s, {:.2} GB remaining, {eta}",
+                                self.transfer_speed / 1e6,
+                                remaining as f64 / 1e9
+                            ))
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                    }
                     if busy {
                         ui.add(
                             egui::Label::new(

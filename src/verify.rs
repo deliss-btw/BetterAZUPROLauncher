@@ -13,6 +13,7 @@ use std::{
 
 #[derive(Clone, Default)]
 pub struct Progress {
+    pub network: u64,
     pub bytes: u64,
     pub total: u64,
     pub checked: usize,
